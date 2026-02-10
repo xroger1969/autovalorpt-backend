@@ -6,7 +6,13 @@ import { createClient } from "@supabase/supabase-js";
 const app = express();
 
 // CORS aberto para já (depois fechamos ao teu domínio do GitHub Pages)
-app.use(cors());
+app.use(cors({
+  origin: [
+    "https://xroger1969.github.io",
+    "http://localhost:5500"
+  ]
+}));
+
 
 const upload = multer({
   storage: multer.memoryStorage(),
