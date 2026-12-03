@@ -143,4 +143,16 @@ app.use((error, req, res, next) => {
   return res.status(400).json({ error: 'Não foi possível ler o formulário. Revê os dados e tenta novamente.' });
 });
 const port = process.env.PORT || 3000;
-app.listen(port, () => console.log('API running on', port));
+app.listen(port, async () => {
+  console.log('API running on', port);
+  try {
+    const [table, storage] = await Promise.all([
+      db.from('avaliacoes').select('id,chave_pedido,notificado', { head: true }).limit(0),
+      db.storage.getBucket('avaliacoes')
+    ]);
+    console.info('Retomas: acesso ao armazenamento', { tabela: !table.error,
+      fotografiasPrivadas: !storage.error && storage.data?.public === false });
+  } catch {
+    console.warn('Retomas: acesso ao armazenamento por confirmar');
+  }
+});
