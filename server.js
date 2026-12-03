@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import { createClient } from '@supabase/supabase-js';
+import { buildRetomaEmail } from './retoma-email.js';
 
 const app = express();
 app.use(cors({ origin: ['https://xroger1969.github.io', 'http://localhost:5500'] }));
@@ -50,16 +51,12 @@ async function notify(record) {
   if (record.notificado) return true;
   if (!process.env.RESEND_API_KEY || !process.env.NOTIFY_EMAIL_FROM || !process.env.NOTIFY_EMAIL_TO) return false;
   try {
-    const details = [
-      `Retoma #${record.id}`, `${record.marca} ${record.modelo} · ${record.ano} · ${record.km} km`,
-      record.combustivel, record.nome, record.contacto, record.email, record.observacoes, ...(record.fotos || [])
-    ].filter(Boolean).join('\n');
     const response = await fetch('https://api.resend.com/emails', {
       method: 'POST', signal: AbortSignal.timeout(10000),
       headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json',
         'Idempotency-Key': `retoma-autovalorpt-${record.id}` },
       body: JSON.stringify({ from: process.env.NOTIFY_EMAIL_FROM, to: process.env.NOTIFY_EMAIL_TO,
-        subject: `Retoma #${record.id} — ${record.marca} ${record.modelo}`, text: details })
+        ...buildRetomaEmail(record) })
     });
     if (!response.ok) {
       console.warn('Aviso de retoma pendente', record.id, response.status);
