@@ -18,6 +18,15 @@ const columns = 'id, nome, email, contacto, marca, modelo, ano, km, combustivel,
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const clean = value => typeof value === 'string' ? value.trim() : '';
 
+const photoTypes = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic',
+  heif: 'image/heif', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif' };
+function photoType(file) {
+  if (/^image\//i.test(file.mimetype)) return file.mimetype;
+  if (file.mimetype && file.mimetype !== 'application/octet-stream') return '';
+  const extension = file.originalname.split('.').pop().toLowerCase();
+  return Object.hasOwn(photoTypes, extension) ? photoTypes[extension] : '';
+}
+
 function vehicleDetails(fields) {
   const notes = clean(fields.observacoes);
   const extras = [['Matrícula', fields.matricula], ['Versão', fields.versao], ['Caixa', fields.caixa]];
@@ -83,7 +92,7 @@ async function save(key, details, files) {
       const name = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-90) || 'foto';
       const path = `${folder}/${index + 1}-${name}`;
       paths.push(path);
-      const uploaded = await bucket.upload(path, file.buffer, { contentType: file.mimetype, upsert: false });
+      const uploaded = await bucket.upload(path, file.buffer, { contentType: photoType(file), upsert: false });
       if (uploaded.error) throw uploaded.error;
       const signed = await bucket.createSignedUrl(path, 7 * 24 * 3600);
       if (signed.error) throw signed.error;
@@ -114,8 +123,7 @@ app.post('/api/avaliacoes', upload.array('fotos', 10), async (req, res) => {
       !Number.isInteger(data.ano) || data.ano < 1886 || data.ano > new Date().getFullYear() + 1) {
     return res.status(400).json({ error: 'Confirma a marca, o modelo, o ano, os quilómetros e o contacto.' });
   }
-  if (files.some(file => !file.size || !(/^image\//i.test(file.mimetype) ||
-      (file.mimetype === 'application/octet-stream' && /\.(heif|heic)$/i.test(file.originalname))))) {
+  if (files.some(file => !file.size || !photoType(file))) {
     return res.status(400).json({ error: 'Escolhe fotografias da viatura em formato de imagem.' });
   }
   try {
