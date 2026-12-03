@@ -1,118 +1,138 @@
-import express from "express";
-import cors from "cors";
-import multer from "multer";
-import { createClient } from "@supabase/supabase-js";
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import { createClient } from '@supabase/supabase-js';
 
 const app = express();
-
-// CORS aberto para já (depois fechamos ao teu domínio do GitHub Pages)
-app.use(cors({
-  origin: [
-    "https://xroger1969.github.io",
-    "http://localhost:5500"
-  ]
-}));
-
-
+app.use(cors({ origin: ['https://xroger1969.github.io', 'http://localhost:5500'] }));
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 6 * 1024 * 1024, files: 10 }
+  limits: { fileSize: 6 * 1024 * 1024, files: 10, fields: 22, fieldSize: 16000, parts: 34 }
 });
+const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+  auth: { persistSession: false }
+});
+const bucket = db.storage.from('avaliacoes');
+const columns = 'id, nome, email, contacto, marca, modelo, ano, km, combustivel, observacoes, fotos, notificado';
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const clean = value => typeof value === 'string' ? value.trim() : '';
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY,
-  { auth: { persistSession: false } }
-);
+function vehicleDetails(fields) {
+  const notes = clean(fields.observacoes);
+  const extras = [['Matrícula', fields.matricula], ['Versão', fields.versao], ['Caixa', fields.caixa]];
+  const lines = extras.filter(([label, value]) => clean(value) && !notes.includes(`${label}: ${clean(value)}`))
+    .map(([label, value]) => `${label}: ${clean(value)}`);
+  return {
+    nome: clean(fields.nome), email: clean(fields.email), contacto: clean(fields.contacto),
+    marca: clean(fields.marca), modelo: clean(fields.modelo), combustivel: clean(fields.combustivel),
+    ano: Number(clean(fields.ano) || NaN), km: Number(clean(fields.km) || NaN),
+    observacoes: [notes, ...lines].filter(Boolean).join('\n') || null
+  };
+}
 
-async function sendEmail(data) {
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      from: process.env.NOTIFY_EMAIL_FROM,
-      to: process.env.NOTIFY_EMAIL_TO,
-      subject: `Novo pedido avaliação AutoValorPT — ${data.marca || ""} ${data.modelo || ""} ${data.ano || ""}`,
-      html: `<h3>Novo pedido de avaliação</h3><pre>${JSON.stringify(data, null, 2)}</pre>`
-    })
-  });
+async function existingReceipt(key) {
+  const result = await db.from('avaliacoes').select(columns).eq('chave_pedido', key).maybeSingle();
+  if (result.error) throw result.error;
+  return result.data;
+}
 
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`Resend falhou: ${t}`);
+async function notify(record) {
+  if (record.notificado) return true;
+  if (!process.env.RESEND_API_KEY || !process.env.NOTIFY_EMAIL_FROM || !process.env.NOTIFY_EMAIL_TO) return false;
+  try {
+    const details = [
+      `Retoma #${record.id}`, `${record.marca} ${record.modelo} · ${record.ano} · ${record.km} km`,
+      record.combustivel, record.nome, record.contacto, record.email, record.observacoes, ...(record.fotos || [])
+    ].filter(Boolean).join('\n');
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST', signal: AbortSignal.timeout(10000),
+      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json',
+        'Idempotency-Key': `retoma-autovalorpt-${record.id}` },
+      body: JSON.stringify({ from: process.env.NOTIFY_EMAIL_FROM, to: process.env.NOTIFY_EMAIL_TO,
+        subject: `Retoma #${record.id} — ${record.marca} ${record.modelo}`, text: details })
+    });
+    if (!response.ok) {
+      console.warn('Aviso de retoma pendente', record.id, response.status);
+      return false;
+    }
+    const update = await db.from('avaliacoes').update({ notificado: true }).eq('id', record.id);
+    if (update.error) console.warn('Estado do aviso por confirmar', record.id);
+    return true;
+  } catch {
+    console.warn('Aviso de retoma por confirmar', record.id);
+    return false;
   }
 }
 
-app.get("/health", (req, res) => res.json({ ok: true }));
+async function discard(paths) {
+  if (!paths.length) return;
+  const result = await bucket.remove(paths).catch(() => ({ error: true }));
+  if (result.error) console.warn('Limpeza pendente de fotografias de retoma');
+}
 
-app.post("/api/avaliacoes", upload.array("fotos", 10), async (req, res) => {
+async function save(key, details, files) {
+  const previous = await existingReceipt(key);
+  if (previous) return { record: previous, status: 200 };
+
+  // Each attempt owns its own paths, even when two submissions arrive together.
+  const paths = [], photos = [];
+  const folder = randomUUID();
   try {
-    const dados = req.body;
-
-    // Guardar primeiro na BD
-    const insert = await supabase
-      .from("avaliacoes")
-      .insert([{
-        nome: dados.nome,
-        email: dados.email,
-        contacto: dados.contacto,
-        ano: Number(dados.ano),
-        marca: dados.marca,
-        modelo: dados.modelo,
-        km: Number(dados.km),
-        combustivel: dados.combustivel,
-        observacoes: dados.observacoes || null,
-        fotos: []
-      }])
-      .select("id")
-      .single();
-
-    if (insert.error) throw new Error(insert.error.message);
-
-    const id = insert.data.id;
-
-    // Upload fotos + links assinados
-    const fotos = [];
-    for (const file of (req.files || [])) {
-      const safeName = (file.originalname || "foto.jpg").replace(/[^a-zA-Z0-9._-]/g, "_");
-      const path = `${id}/${Date.now()}_${safeName}`;
-
-      const up = await supabase.storage
-        .from("avaliacoes")
-        .upload(path, file.buffer, { contentType: file.mimetype, upsert: false });
-
-      if (up.error) throw new Error(up.error.message);
-
-      const link = await supabase.storage
-        .from("avaliacoes")
-        .createSignedUrl(path, 60 * 60 * 24 * 7);
-
-      if (link.error) throw new Error(link.error.message);
-
-      fotos.push(link.data.signedUrl);
+    for (const [index, file] of files.entries()) {
+      const name = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-90) || 'foto';
+      const path = `${folder}/${index + 1}-${name}`;
+      paths.push(path);
+      const uploaded = await bucket.upload(path, file.buffer, { contentType: file.mimetype, upsert: false });
+      if (uploaded.error) throw uploaded.error;
+      const signed = await bucket.createSignedUrl(path, 7 * 24 * 3600);
+      if (signed.error) throw signed.error;
+      photos.push(signed.data.signedUrl);
     }
+  } catch (error) {
+    await discard(paths);
+    throw error;
+  }
+  const inserted = await db.from('avaliacoes').insert({ ...details, chave_pedido: key, fotos: photos }).select(columns).single();
+  if (!inserted.error) return { record: inserted.data, status: 201 };
 
-    // Atualizar BD com links
-    const upd = await supabase
-      .from("avaliacoes")
-      .update({ fotos })
-      .eq("id", id);
+  // A concurrent retry or a lost database response can both follow a successful insert.
+  const saved = await existingReceipt(key);
+  if (!saved || saved.fotos?.[0] !== photos[0]) await discard(paths);
+  if (saved) return { record: saved, status: 200 };
+  throw inserted.error;
+}
 
-    if (upd.error) throw new Error(upd.error.message);
-
-    // Email (garantido)
-    await sendEmail({ ...dados, id, fotos });
-
-    return res.status(201).json({ ok: true, id });
-
-  } catch (e) {
-    console.log(e);
-    return res.status(500).json({ error: e.message || "Erro interno" });
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.post('/api/avaliacoes', upload.array('fotos', 10), async (req, res) => {
+  const fields = req.body || {};
+  const data = vehicleDetails(fields);
+  const key = fields.idempotencyKey === undefined ? randomUUID() : clean(fields.idempotencyKey);
+  const files = req.files || [];
+  if (!uuidV4.test(key) || !data.contacto || !data.marca || !data.modelo ||
+      !Number.isInteger(data.km) || data.km < 0 || data.km > 9999999 ||
+      !Number.isInteger(data.ano) || data.ano < 1886 || data.ano > new Date().getFullYear() + 1) {
+    return res.status(400).json({ error: 'Confirma a marca, o modelo, o ano, os quilómetros e o contacto.' });
+  }
+  if (files.some(file => !file.size || !(/^image\//i.test(file.mimetype) ||
+      (file.mimetype === 'application/octet-stream' && /\.(heif|heic)$/i.test(file.originalname))))) {
+    return res.status(400).json({ error: 'Escolhe fotografias da viatura em formato de imagem.' });
+  }
+  try {
+    const { record, status } = await save(key, data, files);
+    const notificado = await notify(record);
+    return res.status(status).json({ ok: true, id: record.id, notificado });
+  } catch (error) {
+    console.error('Falha ao guardar avaliação', error.code || error.name || 'storage');
+    return res.status(503).json({ error: 'Não foi possível confirmar o pedido. Podes tentar novamente.' });
   }
 });
-
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof multer.MulterError) {
+    return res.status(413).json({ error: 'Escolhe até 10 fotografias com o máximo de 6 MB cada.' });
+  }
+  return res.status(400).json({ error: 'Não foi possível ler o formulário. Revê os dados e tenta novamente.' });
+});
 const port = process.env.PORT || 3000;
-app.listen(port, () => console.log("API running on", port));
+app.listen(port, () => console.log('API running on', port));
